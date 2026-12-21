@@ -1,0 +1,765 @@
+--- a/common/trade_shim.c
++++ b/common/trade_shim.c
+@@ -44,7 +44,7 @@
+ #define TRADE_SHIM_MAX_REREQUESTS 3
+ /* Lead role: the Switch buffers its party and clears its block flags a few frames
+    after its extra round is answered. Delay before releasing the GBA's held request and
+-   block. A hold with no extra round ends after the timeout. */
++   block. The timeout diagnoses a missing handshake or incomplete block. */
+ #define TRADE_SHIM_RELEASE_MS 150
+ #define TRADE_SHIM_HOLD_TIMEOUT_MS 5000
+ /* Lead role: repeat an unanswered request after this. Longer because the Switch's
+@@ -170,13 +170,32 @@
+     struct { bool active; uint8_t count; uint32_t sent, echoed; uint8_t data[32][12]; } cb;
+     /* Parent's block in flight. Joiner role: gap logging. Lead role: fragments kept for
+        replay, since the Switch wipes a block that arrives early. */
+-    struct { bool active; uint8_t count, expect; uint32_t have; uint8_t data[32][12]; } pb;
++    struct { bool active, has_init; uint8_t count, expect; uint32_t have; uint8_t init_slot[14]; uint8_t data[32][12]; } pb;
+     int replay_index, replay_count;   /* lead release: init, fragments, request */
+     bool request_answering;           /* lead: Switch's answering block has begun */
++    /* Trade menu entry and post-trade return: five BufferTradeParties batches (17, 17, 17, 19, 4
++       fragments). prev[]/curr[] are for exact 12-byte comparison against late child
++       HandleSendFailure resends only; never logged and never used to construct packets. */
++    struct {
++        unsigned batch;
++        uint8_t expect, prev_count;
++        bool init, previous, ambiguous, reported, parent_init;
++        bool inferred, changed, done, button_ready, orphan;
++        int64_t progress, report_at, pressed_at;
++        uint8_t parent_data[19][12], init_slot[14];
++        uint32_t parent_mask;
++        uint8_t curr[19][12];
++        uint8_t prev[19][12];
++    } party;
+     /* Lead hold: GBA block commands held from its last post-trade round until the
+        Switch's extra round is answered. */
+-    bool hold;
++    bool hold, hold_invalid, hold_reported, lead_closed;
+     int64_t hold_since, release_at;
++    /* Desensitized post-trade state tracing (opcodes, counts, round numbers only). */
++    int64_t pt_until;
++    uint8_t pt_pcnt, pt_ccnt;
++    uint32_t pt_pmask, pt_cmask;
++    bool pt_pinit_logged, pt_cinit_logged;
+     int echoes_synthesized, resends_restamped;
+     /* Child's newest command frame as received. */
+     uint8_t last_frame[16];
+@@ -811,6 +830,405 @@
+ 
+ /* ---- lead role: GBA is parent, Switch is child ------------------------------------ */
+ 
++/* Native two-player trade. A request and its data belong to one menu entry.
++   Never let a preceding menu block or a confirm answer a new party request. */
++static void lead_clear_block(void)
++{
++    s.request_type = -1;
++    s.request_answering = s.request_served = false;
++    memset(&s.party, 0, sizeof(s.party));
++    s.request_at = 0;
++    s.request_attempts = 0;
++    s.request_frags = 0;
++    s.replay_index = s.replay_count = 0;
++    s.hold = s.hold_invalid = s.hold_reported = false;
++    s.hold_since = s.release_at = 0;
++    memset(&s.pb, 0, sizeof(s.pb));
++}
++
++/* Final for this two-player session. Keep the standby handshake alive
++   but never issue another synthetic party request after either peer closes. */
++static void lead_close_blocks(void)
++{
++    lead_clear_block();
++    s.lead_closed = true;
++}
++
++enum { PARTY_FRAGS = 17, PARTY_MAX_FRAGS = 19, PARTY_MAX_BATCH = 5 };
++
++/* BLOCK_REQ_SIZE_NONE and BLOCK_REQ_SIZE_200 both use the 200-byte buffer. */
++static bool party_request(int request) { return request == 0 || request == 1; }
++
++static uint8_t batch_frags(int request)
++{
++    if (request == 0 || request == 1) return 17;
++    if (request == 3) return 19;
++    if (request == 4) return 4;
++    return 0;
++}
++
++static bool pt_on(int64_t now_ms) { return s.pt_until && now_ms <= s.pt_until; }
++
++static unsigned pt_popcnt(uint32_t x)
++{
++    unsigned n = 0;
++    for (; x; x &= x - 1u) ++n;
++    return n;
++}
++
++static void pt_flush_p(int64_t now_ms)
++{
++    if (!s.pt_pinit_logged) return;
++    if (pt_on(now_ms)) printf("NATIVE pt pblk got=%u/%u\n", pt_popcnt(s.pt_pmask), (unsigned)s.pt_pcnt);
++    s.pt_pinit_logged = false;
++    s.pt_pcnt = 0;
++    s.pt_pmask = 0;
++}
++
++static void pt_flush_c(int64_t now_ms)
++{
++    if (!s.pt_cinit_logged) return;
++    if (pt_on(now_ms)) printf("NATIVE pt cblk got=%u/%u req=%d\n", pt_popcnt(s.pt_cmask), (unsigned)s.pt_ccnt, s.request_type);
++    s.pt_cinit_logged = false;
++    s.pt_ccnt = 0;
++    s.pt_cmask = 0;
++}
++
++/* Native two-player BufferTradeParties. A100 is normally sent just once.
++   A new parent INIT can expose its loss, but is never itself a reason to
++   request a block. Only synthesize the control word after validating the
++   complete new block. No reconstructed data, no requests during a reply. */
++static unsigned menu_type(unsigned batch)
++{
++    static const unsigned types[] = {0, 1, 1, 1, 3, 4};
++    return batch <= PARTY_MAX_BATCH ? types[batch] : 0;
++}
++
++static uint32_t menu_all(void) { return (1u << s.party.expect) - 1u; }
++
++static bool menu_complete(void)
++{
++    return s.party.batch && !s.party.ambiguous && s.party.parent_init &&
++           s.party.parent_mask == menu_all() && s.party.init &&
++           s.request_served && s.request_frags == menu_all();
++}
++
++static void menu_progress(int64_t now)
++{
++    s.party.progress = now;
++    s.party.report_at = now + 2500;
++    s.party.button_ready = false;
++    s.party.pressed_at = 0;
++    if (!s.party.done && menu_complete()) {
++        s.party.done = true;
++        printf("NATIVE sync done b=%u n=%u tries=%u\n", s.party.batch,
++               (unsigned)s.party.expect, (unsigned)s.request_attempts);
++    }
++}
++
++static void menu_start(unsigned batch, unsigned type, bool inferred, int64_t now)
++{
++    bool prior = menu_complete();
++    if (prior) {
++        memcpy(s.party.prev, s.party.curr, (size_t)s.party.expect * 12u);
++        s.party.prev_count = s.party.expect;
++    } else {
++        s.party.prev_count = 0;
++    }
++    s.party.previous = prior;
++    s.party.batch = batch;
++    s.party.expect = batch_frags(type);
++    s.party.inferred = inferred;
++    s.party.init = s.party.reported = s.party.ambiguous = false;
++    s.party.parent_init = s.party.done = s.party.changed = s.party.orphan = false;
++    s.party.parent_mask = 0;
++    s.request_type = (int)type;
++    s.request_served = s.request_answering = false;
++    s.request_at = now;
++    s.request_attempts = 0;
++    s.request_frags = 0;
++    menu_progress(now);
++    printf("NATIVE sync start b=%u t=%u inferred=%u\n",batch,type,(unsigned)inferred);
++}
++
++/* Track real requests in order. Duplicates never restart the retry budget.
++   Initial room inspection uses request 0. Only 1 starts the entry menu. */
++static void menu_request(uint16_t type, int64_t now)
++{
++    if (s.lead_closed) return;
++    if (s.party.batch && type == s.request_type && !menu_complete()) {
++        if (s.request_served && s.party.batch < 3 && type == 1) {
++            /* A real request after a complete child reply may expose a missed
++               parent fragment. Never merge masks or infer based on that block. */
++            menu_start(s.party.batch+1, type, false, now);
++            return;
++        }
++        if (s.party.inferred) {
++            s.party.inferred = false;
++            s.request_at = now;
++            printf("NATIVE sync req_arrived b=%u\n", s.party.batch);
++        }
++        return;
++    }
++    unsigned next = s.party.batch + 1;
++    if (next <= PARTY_MAX_BATCH && type == menu_type(next) && !s.post_trade) {
++        if (s.party.batch && !menu_complete()) {
++            /* A different real request ends our ability to infer this sequence. */
++            lead_clear_block();
++        } else {
++            menu_start(next, type, false, now);
++            return;
++        }
++    } else if (s.party.batch) {
++        /* An explicit fresh 200-byte request can also start a new series. */
++        if (type == 1 && menu_complete() && !s.post_trade) {
++            menu_start(1, type, false, now);
++            return;
++        }
++        lead_clear_block();
++        return;  /* out of sequence: forward original, do not invent a retry */
++    }
++    s.request_type = type;
++    s.request_served = s.request_answering = false;
++    s.request_at = now;
++    s.request_attempts = 0;
++    s.request_frags = 0;
++}
++
++static void menu_parent(uint16_t cmd, uint16_t value, const uint8_t *slot, int64_t now)
++{
++    if (s.hold || s.lead_closed || s.post_trade) return;
++    if (cmd == RFUCMD_SEND_BLOCK_INIT) {
++        bool native_owner = rd16(slot + 4) == 0x80;
++        if (!s.party.batch) {
++            /* Entry only: the join protocol's fourth standby, not discovery. */
++            if (s.trades || s.last_round != 3 || value != PARTY_FRAGS || !native_owner)
++                return;
++            menu_start(1, 1, true, now);
++        } else if (menu_complete()) {
++            unsigned next = s.party.batch + 1;
++            if (next > PARTY_MAX_BATCH || !native_owner ||
++                value != batch_frags(menu_type(next))) {
++                lead_clear_block();
++                return;
++            }
++            if (now - s.party.progress < 150) return; /* close duplicate */
++            menu_start(next, menu_type(next), true, now);
++        }
++        if (value != s.party.expect) {
++            lead_clear_block();
++            return;
++        }
++        if (s.party.parent_init) {
++            if (memcmp(s.party.init_slot,slot,14)) s.party.ambiguous = true;
++            return;
++        }
++        memcpy(s.party.init_slot,slot,14);
++        s.party.parent_init = true;
++        if (!native_owner) s.party.ambiguous = true;
++        menu_progress(now);
++    } else if (s.party.batch && (cmd & 0xff00u) == RFUCMD_SEND_BLOCK) {
++        unsigned i = cmd & 255u;
++        if (!s.party.parent_init || i >= s.party.expect) {
++            s.party.ambiguous = true;
++            return;
++        }
++        uint32_t bit = 1u << i;
++        /* Padding in a final slot is not evidence of a different party. */
++        unsigned meaningful = i+1u < s.party.expect ? 12u : (s.party.expect==17 ? 8u : 4u);
++        bool differs = memcmp(s.party.parent_data[i],slot+2,meaningful) != 0;
++        if (s.party.parent_mask & bit) {
++            if (differs && !s.party.done) s.party.ambiguous = true;
++            return;
++        }
++        if (!s.party.previous || s.party.prev_count != s.party.expect || differs)
++            s.party.changed = true;
++        memcpy(s.party.parent_data[i],slot+2,12);
++        s.party.parent_mask |= bit;
++        menu_progress(now);
++    }
++}
++
++/* Measured observations only. P/C masks give the missing zero-based indices.
++   Called on the main task even if neither side sends or the TX queue is busy. */
++static void menu_report(int64_t now)
++{
++    if (s.lead_closed || (!s.party.batch && !s.hold) || menu_complete() ||
++        !s.party.report_at || now < s.party.report_at) return;
++    s.party.report_at = now + 5000;
++    unsigned all = s.hold ? 0x1ffffu : menu_all();
++    unsigned pm = s.hold ? s.pb.have : s.party.parent_mask;
++    printf("NATIVE sync wait b=%u pMiss=%05x cMiss=%05x ci=%u conflict=%u reqLost=%u same=%u tries=%u age=%u\n",
++           s.hold ? 1u : s.party.batch, all & ~pm, all & ~(unsigned)s.request_frags,
++           (unsigned)s.party.init, (unsigned)(s.hold_invalid || s.party.ambiguous || s.party.orphan),
++           (unsigned)(s.party.inferred || s.request_type < 0),
++           (unsigned)(s.party.inferred && s.party.previous && !s.party.changed),
++           (unsigned)s.request_attempts, (unsigned)(now-s.party.progress));
++}
++
++/* Never time out a live trade. Manual escape is available only after a
++   stalled menu, not in the save rounds, after completion, or during replay.
++   It requires a released button AFTER eligibility, then a new 3s press. */
++bool trade_shim_menu_poll(int64_t now, bool pressed)
++{
++    menu_report(now);
++    bool stalled = s.hold ? (s.release_at && s.request_type >= 0 && !s.replay_count)
++                          : (s.party.batch && !menu_complete());
++    if (s.lead_closed || s.post_trade || !stalled || now-s.party.progress < 15000) {
++        s.party.button_ready = false;
++        s.party.pressed_at = 0;
++    } else if (!pressed) {
++        if (!s.party.button_ready) printf("NATIVE sync stalled hold BOOT 3s to leave\n");
++        s.party.button_ready = true;
++        s.party.pressed_at = 0;
++    } else if (s.party.button_ready) {
++        if (!s.party.pressed_at) s.party.pressed_at = now;
++        if (now-s.party.pressed_at >= 3000) {
++            lead_close_blocks();
++            printf("NATIVE sync manual leave\n");
++            return true;
++        }
++    }
++    return false;
++}
++
++
++static void hold_party_slot(uint16_t cmd, uint16_t value, uint8_t *slot, int64_t now_ms)
++{
++    /* During the paced release, freeze the validated block. The second slot
++       (the child's echo) is always processed by the caller. */
++    if (!s.replay_count && !s.hold_invalid)
++    {
++        if (cmd == RFUCMD_SEND_BLOCK_REQ)
++        {
++            if (s.party.inferred && party_request(value)) {
++                s.request_type = value;
++                s.party.inferred = false;
++            }
++            if (!party_request(value) || (s.request_type >= 0 && s.request_type != value)) s.hold_invalid = true;
++            else if (s.request_type < 0)
++            {
++                s.request_type = value;
++                menu_progress(now_ms);
++                log_event(now_ms, EV_REQUEST, 2, value, 0);
++                if (pt_on(now_ms)) printf("NATIVE pt hreq t=%u\n", value);
++            }
++        }
++        else if (cmd == RFUCMD_SEND_BLOCK_INIT)
++        {
++            /* Only inside the post-save hold, never at an arbitrary 17-frame INIT.
++               Even a missing request cannot release bytes before the extra round. */
++            if (s.request_type < 0 && value == PARTY_FRAGS && rd16(slot + 4) == 0x80) {
++                s.request_type = 1;
++                s.party.inferred = true;
++                printf("NATIVE sync missing first request\n");
++            }
++            /* The parent repeats INIT. Identical copies must not erase progress. */
++            if (party_request(s.request_type))
++            {
++                if (value != PARTY_FRAGS) s.hold_invalid = true;
++                else if (s.pb.has_init && memcmp(s.pb.init_slot, slot, 14) != 0)
++                {
++                    unsigned changed = 0;
++                    for (unsigned j = 0; j < 7; ++j)
++                        if (rd16(s.pb.init_slot + 2*j) != rd16(slot + 2*j)) changed |= 1u << j;
++                    printf("NATIVE party INIT changed_words=%02x\n", changed);
++                    s.hold_invalid = true;
++                }
++                else
++                {
++                    if (!s.pb.has_init && pt_on(now_ms))
++                        printf("NATIVE pt hinit cnt=%u w2=%04x\n", value, (unsigned)rd16(slot + 4));
++                    if (!s.pb.has_init) menu_progress(now_ms);
++                    memcpy(s.pb.init_slot, slot, 14);
++                    s.pb.has_init = true;
++                    s.pb.active = true;
++                    s.pb.count = PARTY_FRAGS;
++                }
++            }
++        }
++        else if (s.pb.active)
++        {
++            unsigned index = cmd & 0xff;
++            if (index >= PARTY_FRAGS) s.hold_invalid = true;
++            else if (s.pb.have & (1u << index))
++            {
++                if (memcmp(s.pb.data[index], slot + 2, index + 1u < PARTY_FRAGS ? 12u : 8u)) s.hold_invalid = true;
++            }
++            else
++            {
++                memcpy(s.pb.data[index], slot + 2, 12);
++                s.pb.have |= 1u << index;
++                menu_progress(now_ms);
++            }
++        }
++        if (s.hold_invalid)
++            printf("NATIVE party conflict: cmd=%04x req=%d cnt=%u\n",
++                   (unsigned)cmd, s.request_type, (unsigned)s.pb.count);
++    }
++    memset(slot, 0, 14);
++}
++
++/* On the wire a child's HandleSendFailure may resend any un-echoed fragment of
++   the previous completed block across the next REQ. Discount an exact 12-byte
++   match to the completed previous batch while no new INIT has arrived. All
++   frames still go to the parent with their original mod-8 tags. */
++static bool lead_party_tail(uint16_t cmd, const uint8_t *slot, bool full_slot)
++{
++    if (!s.party.batch || s.hold || s.request_served || s.lead_closed) return false;
++    unsigned index = cmd & 31u;
++    if (!full_slot) {
++        if (cmd == RFUCMD_SEND_BLOCK_INIT || (cmd & 0xff00) == RFUCMD_SEND_BLOCK)
++            s.party.ambiguous = s.request_answering = true;
++        return false;
++    }
++    if (cmd == RFUCMD_SEND_BLOCK_INIT) {
++        s.request_answering = true;
++        if (rd16(slot + 2) != s.party.expect) {
++            if (!s.party.ambiguous) printf("NATIVE party mismatch batch=%u\n", s.party.batch);
++            s.party.ambiguous = true;
++        } else {
++            if (s.party.orphan) {
++                printf("NATIVE sync reanchor b=%u\n", s.party.batch);
++                s.party.orphan = false;
++            }
++            if (!s.party.init) menu_progress(s.clock_ms);
++            s.party.init = true;  /* repeated INIT must not clear progress */
++        }
++        return false;
++    }
++    if ((cmd & 0xff00) != RFUCMD_SEND_BLOCK) return false;
++    if (!s.request_answering && s.party.previous && index < s.party.prev_count &&
++        !memcmp(s.party.prev[index], slot + 2, index + 1u < s.party.prev_count ? 12u : (s.party.prev_count == 17u ? 8u : 4u))) {
++        if (!s.party.reported) printf("NATIVE party prior_frag batch=%u idx=%u\n", s.party.batch, index);
++        s.party.reported = true;
++        return true;
++    }
++    s.request_answering = true;
++    if (!s.party.init) {
++        /* Do not assign a payload from before INIT to either batch. An
++           actual future INIT may anchor the response, but never retry into
++           silence after an unclassified frame. */
++        if (!s.party.orphan)
++            printf("NATIVE party uncertain batch=%u index=%u\n",s.party.batch,index);
++        s.party.orphan = true;
++        return false;
++    }
++    if (index >= s.party.expect) s.party.ambiguous = true;
++    if (s.party.ambiguous) return false;
++    if ((s.request_frags & (1u << index)) &&
++        memcmp(s.party.curr[index], slot + 2, index + 1u < s.party.expect ? 12u : (s.party.expect == 17u ? 8u : 4u))) {
++        s.party.ambiguous = true;
++        return false;
++    }
++    if (s.request_frags & (1u << index)) return false;
++    memcpy(s.party.curr[index], slot + 2, 12);
++    s.request_frags |= 1u << index;
++    s.request_served = s.request_frags == menu_all();
++    menu_progress(s.clock_ms);
++    return false;
++}
++
+ size_t trade_shim_lead_child(uint8_t *payload, size_t length, int64_t now_ms, uint8_t *reply, size_t reply_capacity, bool *forward)
+ {
+     if (forward) *forward = true;
+@@ -819,12 +1237,38 @@
+     if (((rd16(payload) >> 10) & 15) != 4) return 0;  /* not a UNI frame */
+     uint8_t *slot = payload + 2;
+     if (slot[1] == 0) return 0;                        /* idle: no command */
+-    s.quiet_since = s.last_command_ms = now_ms;
++    s.quiet_since = now_ms;
+     s.have_tag = true;
+     uint16_t command = (uint16_t)((slot[1] << 8) | (slot[0] & 0x1f));
+     uint8_t index = (uint8_t)(slot[0] & 0x1f);
+     bool fragment = (command & 0xff00) == RFUCMD_SEND_BLOCK;
+-    if (s.request_type >= 0 && !s.request_served)
++    /* Match native_core child_close: only the full 14-byte UNI slot. */
++    if (command == RFUCMD_READY_CLOSE_LINK && length == 16 && (payload[0] & 31u) == 14)
++        lead_close_blocks();
++    if (pt_on(now_ms))
++    {
++        if (command == RFUCMD_SEND_BLOCK_INIT)
++        {
++            uint16_t cnt = rd16(slot + 2);
++            if (!s.pt_cinit_logged || cnt != s.pt_ccnt)
++            {
++                pt_flush_c(now_ms);
++                s.pt_ccnt = (uint8_t)(cnt <= 32 ? cnt : 32);
++                s.pt_cmask = 0;
++                s.pt_cinit_logged = true;
++                printf("NATIVE pt cinit cnt=%u w2=%04x req=%d\n", (unsigned)cnt, (unsigned)rd16(slot + 4), s.request_type);
++            }
++        }
++        else if (fragment && s.pt_cinit_logged && index < s.pt_ccnt)
++        {
++            s.pt_cmask |= 1u << index;
++            uint32_t all = s.pt_ccnt == 32 ? 0xffffffffu : (1u << s.pt_ccnt) - 1u;
++            if (s.pt_cmask == all) pt_flush_c(now_ms);
++        }
++    }
++    if (!lead_party_tail(command, slot, length == 16 && (payload[0] & 31u) == 14))
++        s.last_command_ms = now_ms;
++    if (!s.party.batch && !s.hold && s.request_type >= 0 && !s.request_served)
+     {
+         size_t type = (size_t)s.request_type;
+         if (command == RFUCMD_SEND_BLOCK_INIT || fragment) s.request_answering = true;
+@@ -847,6 +1291,7 @@
+         /* Extra round retried: the answer has not reached the Switch yet. */
+         wr16(slot + 2, 0xffff);
+         log_event(now_ms, EV_CHILD_STANDBY, 1, (uint16_t)c, 0xffff);
++        if (pt_on(now_ms)) printf("NATIVE pt csb c=%d fake\n", c);
+         return build_host_frame(reply, RFUCMD_READY_EXIT_STANDBY, (uint16_t)c, RFUCMD_READY_EXIT_STANDBY, (uint16_t)c);
+     }
+     int p = to_behind(c);
+@@ -859,16 +1304,24 @@
+            the GBA never answers. Answered here and forwarded as 0xffff, since the GBA's
+            barrier of that number is still ahead. */
+         wr16(slot + 2, (uint16_t)p);
+-        if (!s.post_trade || s.injected || (s.answers_since_confirm < TRADE_SHIM_CHILD_ROUNDS && !s.closing)) return 0;
++        if (!s.post_trade || s.injected || (s.answers_since_confirm < TRADE_SHIM_CHILD_ROUNDS && !s.closing))
++        {
++            if (pt_on(now_ms)) { pt_flush_c(now_ms); printf("NATIVE pt csb c=%d->%d norm\n", c, p); }
++            return 0;
++        }
+         add_fake(c);
+         s.fake_round = c;
+         s.injected = true;
+         s.post_trade = false;
+         ++s.injections;
+-        if (s.hold) s.release_at = now_ms + TRADE_SHIM_RELEASE_MS;
++        if (s.hold) {
++            s.release_at = now_ms + TRADE_SHIM_RELEASE_MS;
++            menu_progress(now_ms);
++        }
+         wr16(slot + 2, 0xffff);
+         log_event(now_ms, EV_INJECT, 1, (uint16_t)c, (uint16_t)s.answers_since_confirm);
+         printf("LDN_BRIDGE answered the Switch's extra standby round %d for the GBA after %d rounds\n", c, s.answers_since_confirm);
++        if (pt_on(now_ms)) printf("NATIVE pt csb c=%d->%d extra ans=%d\n", c, p, s.answers_since_confirm);
+         n = build_host_frame(reply, RFUCMD_READY_EXIT_STANDBY, (uint16_t)c, RFUCMD_READY_EXIT_STANDBY, (uint16_t)c);
+     }
+     else
+@@ -878,6 +1331,7 @@
+         ++s.reanswers;
+         log_event(now_ms, EV_REANSWER, 1, (uint16_t)c, (uint16_t)p);
+         printf("LDN_BRIDGE Switch is retrying standby round %d that the GBA already answered (as %d), answering for it\n", c, p);
++        if (pt_on(now_ms)) printf("NATIVE pt csb c=%d->%d reans\n", c, p);
+         n = build_host_frame(reply, RFUCMD_READY_EXIT_STANDBY, (uint16_t)c, RFUCMD_READY_EXIT_STANDBY, (uint16_t)c);
+     }
+     /* A party request refused during that barrier is repeated by
+@@ -888,6 +1342,7 @@
+ void trade_shim_lead_parent(uint8_t *payload, size_t length, int64_t now_ms)
+ {
+     s.clock_ms = now_ms;
++    menu_report(now_ms);
+     if (length < 3) return;
+     uint32_t header = payload[0] | (payload[1] << 8) | ((uint32_t)payload[2] << 16);
+     if (((header >> 14) & 15) != 4) return;             /* not a UNI frame */
+@@ -899,58 +1354,67 @@
+         uint16_t command = rd16(slot), value = rd16(slot + 2);
+         if (command == 0) continue;
+         s.quiet_since = now_ms;
+-        if (i == 0 && (command & 0xff00) == RFUCMD_SEND_BLOCK && s.pb.active)
+-        {
+-            uint8_t index = (uint8_t)(command & 0x1f);
+-            if (index < s.pb.count) { memcpy(s.pb.data[index], slot + 2, 12); s.pb.have |= 1u << index; }
+-        }
++        /* Only slot 1 carries the child's mod-8 tag. Compare locally,
++           preserving both the actual echo bytes and the parent opcode. */
++        const uint16_t close_cmd = i == 1 ? (command & 0xff1fu) : command;
++        if (close_cmd == RFUCMD_READY_CLOSE_LINK) lead_close_blocks();
+         if (i == 0)
+         {
++            menu_parent(command, value, slot, now_ms);
++            if (s.hold && (command == RFUCMD_SEND_BLOCK_REQ || command == RFUCMD_SEND_BLOCK_INIT ||
++                           (command & 0xff00) == RFUCMD_SEND_BLOCK))
++            {
++                hold_party_slot(command, value, slot, now_ms);
++                continue;
++            }
+             if (command == RFUCMD_SEND_BLOCK_INIT)
+             {
+                 if (value != s.host_block_count) log_event(now_ms, EV_HOST_BLOCK, 0, value, 0);
+                 s.host_block_count = value;
+-                s.pb.active = value >= 1 && value <= 32;
+-                s.pb.count = (uint8_t)value;
+-                s.pb.have = 0;
+-            }
+-            if (s.hold && (command == RFUCMD_SEND_BLOCK_REQ || command == RFUCMD_SEND_BLOCK_INIT || (command & 0xff00) == RFUCMD_SEND_BLOCK))
+-            {
+-                /* GBA past its last barrier, Switch still in its extra one. A request now
+-                   would arrive before the Switch buffers its party and the block would be
+-                   cleared. Held here, released by trade_shim_lead_inject. */
+-                if (command == RFUCMD_SEND_BLOCK_REQ)
++                if (pt_on(now_ms) && (!s.pt_pinit_logged || value != s.pt_pcnt))
+                 {
+-                    s.request_type = value;
+-                    s.request_served = s.request_answering = false;
+-                    s.request_attempts = 0;
+-                    s.request_frags = 0;
+-                    log_event(now_ms, EV_REQUEST, 2, value, 0);
++                    pt_flush_p(now_ms);
++                    s.pt_pcnt = (uint8_t)(value <= 32 ? value : 32);
++                    s.pt_pmask = 0;
++                    s.pt_pinit_logged = true;
++                    printf("NATIVE pt pinit cnt=%u w2=%04x\n", (unsigned)value, (unsigned)rd16(slot + 4));
+                 }
+-                memset(slot, 0, 14);
+-                continue;
+             }
+             else if (command == RFUCMD_SEND_BLOCK && s.host_block_count == 2 && value == LINKCMD_CONFIRM_FINISH_TRADE)
+             {
++                lead_clear_block();
+                 s.post_trade = true;
+                 s.injected = false;
+                 s.closing = false;
+                 s.answers_since_confirm = 0;
+                 s.fake_round = -1;
+-                s.hold = false;
+-                s.release_at = 0;
++                s.host_block_count = 0;
+                 ++s.trades;
++                s.pt_until = now_ms + 30000;
++                s.pt_pinit_logged = s.pt_cinit_logged = false;
++                s.pt_pcnt = s.pt_ccnt = 0;
++                s.pt_pmask = s.pt_cmask = 0;
+                 log_event(now_ms, EV_CONFIRM, 1, (uint16_t)s.trades, (uint16_t)(s.last_round + 1));
+                 printf("LDN_BRIDGE trade %d confirmed, watching the post-trade standby rounds\n", s.trades);
++                printf("NATIVE pt confirm t=%d last=%d\n", s.trades, s.last_round);
++            }
++            else if ((command & 0xff00) == RFUCMD_SEND_BLOCK && pt_on(now_ms) && s.pt_pinit_logged)
++            {
++                unsigned idx = command & 0xff;
++                if (idx < s.pt_pcnt)
++                {
++                    s.pt_pmask |= 1u << idx;
++                    uint32_t all = s.pt_pcnt == 32 ? 0xffffffffu : (1u << s.pt_pcnt) - 1u;
++                    if (s.pt_pmask == all) pt_flush_p(now_ms);
++                }
+             }
+             else if (command == RFUCMD_SEND_BLOCK_REQ)
+             {
+-                s.request_type = value;
+-                s.request_served = s.request_answering = false;
+-                s.request_at = now_ms;
+-                s.request_attempts = 0;
+-                s.request_frags = 0;
++                pt_flush_p(now_ms);
++                pt_flush_c(now_ms);
++                menu_request(value, now_ms);
+                 log_event(now_ms, EV_REQUEST, s.post_trade ? 1 : 0, value, 0);
++                if (pt_on(now_ms)) printf("NATIVE pt preq t=%u\n", (unsigned)value);
+             }
+             else if (command == RFUCMD_READY_CLOSE_LINK && s.post_trade && !s.closing)
+             {
+@@ -962,13 +1426,20 @@
+         if (command != RFUCMD_READY_EXIT_STANDBY) continue;
+         if (i == 0 && (int)value > s.last_round)
+         {
++            pt_flush_p(now_ms);
++            if (s.party.batch && !s.hold) lead_clear_block();
+             s.last_round = value;
+-            if (s.post_trade && ++s.answers_since_confirm == TRADE_SHIM_CHILD_ROUNDS && !s.hold)
+-            {
++            if (s.post_trade && ++s.answers_since_confirm == TRADE_SHIM_CHILD_ROUNDS && !s.hold && !s.lead_closed)
++            {
++                lead_clear_block();
+                 s.hold = true;
+                 s.hold_since = now_ms;
++                menu_progress(now_ms);
+                 s.release_at = 0;
+             }
++            if (pt_on(now_ms))
++                printf("NATIVE pt psb r=%u->%u ans=%d hold=%d\n",
++                       (unsigned)value, (unsigned)to_ahead(value), s.answers_since_confirm, s.hold ? 1 : 0);
+         }
+         uint16_t child_value = (uint16_t)to_ahead(value);
+         wr16(slot + 2, child_value);
+@@ -982,7 +1453,14 @@
+ {
+     int k = s.replay_index++;
+     if (k == s.replay_count - 1) return build_host_frame(out, RFUCMD_SEND_BLOCK_REQ, (uint16_t)s.request_type, 0, 0);
+-    if (k == 0) return build_host_frame(out, RFUCMD_SEND_BLOCK_INIT, s.pb.count, 0x80, 0);
++    if (k == 0)
++    {
++        size_t n = build_host_frame(out, RFUCMD_SEND_BLOCK_INIT, s.pb.count, 0, 0);
++        /* Replay the parent's exact 14-byte INIT slot, keeping slot 1 clear. */
++        if (s.pb.has_init) memcpy(out + 3, s.pb.init_slot, 14);
++        else wr16(out + 7, 0x80);
++        return n;
++    }
+     uint8_t index = (uint8_t)(k - 1);
+     memset(out, 0, 73);
+     out[0] = 0x46; out[1] = 0x00; out[2] = 0x05;
+@@ -998,35 +1476,58 @@
+ 
+ size_t trade_shim_lead_inject(int64_t now_ms, uint8_t *out, size_t capacity)
+ {
+-    if (capacity < 73) return 0;
++    if (s.lead_closed || capacity < 73) return 0;
++    menu_report(now_ms);
+     if (s.replay_index < s.replay_count)
+     {
+         size_t n = lead_release_frame(out);
+-        if (s.replay_index == s.replay_count && s.hold) { s.hold = false; s.request_at = now_ms; }
++        if (s.replay_index == s.replay_count && s.hold)
++        {
++            s.hold = false;
++            menu_start(1, (unsigned)s.request_type, s.party.inferred, now_ms);
++            s.party.parent_init = true;
++            s.party.parent_mask = s.pb.have;
++            memcpy(s.party.init_slot, s.pb.init_slot, 14);
++            memcpy(s.party.parent_data, s.pb.data, PARTY_FRAGS * 12u);
++            memset(&s.pb, 0, sizeof(s.pb));
++            if (pt_on(now_ms)) printf("NATIVE pt rel_done req=%d\n", s.request_type);
++        }
+         return n;
+     }
+     if (s.hold)
+     {
+-        /* Release after release_at, or after the timeout if no extra round came. Block
+-           and request if the block is whole, else the request alone. */
+-        const bool timeout = now_ms - s.hold_since > TRADE_SHIM_HOLD_TIMEOUT_MS;
+-        if (s.request_type < 0) { if (timeout) s.hold = false; return 0; }
+-        const bool due = (s.release_at && now_ms >= s.release_at) || timeout;
+-        if (!due) return 0;
+-        if (!parent_block_whole() && !timeout && now_ms < s.release_at + 500) return 0;
+-        s.replay_count = parent_block_whole() ? 2 + s.pb.count : 1;
++        /* The deadline cannot turn old or partial bytes into a complete team.
++           Wait for late fragments; a real close or a reset cancels the hold. */
++        const bool ready = !s.hold_invalid && s.release_at && now_ms >= s.release_at &&
++                           party_request(s.request_type) && s.pb.count == PARTY_FRAGS &&
++                           parent_block_whole();
++        if (!ready)
++        {
++            if (!s.hold_reported && now_ms - s.hold_since >= TRADE_SHIM_HOLD_TIMEOUT_MS)
++            {
++                s.hold_reported = true;
++                printf("NATIVE party waiting: req=%d init=%u mask=%05x barrier=%d conflict=%d\n",
++                       s.request_type, (unsigned)s.pb.count, (unsigned)s.pb.have,
++                       s.release_at != 0, s.hold_invalid);
++            }
++            return 0;
++        }
++        s.replay_count = 2 + PARTY_FRAGS;
+         s.replay_index = 0;
+         s.release_at = 0;
+         log_event(now_ms, EV_REREQUEST, 0x20, (uint16_t)s.request_type, (uint16_t)s.replay_count);
+-        printf("LDN_BRIDGE releasing the GBA's %sparty request %d to the Switch\n",
+-               s.replay_count > 1 ? "block and " : "", s.request_type);
+-        size_t n = lead_release_frame(out);
+-        if (s.replay_index == s.replay_count) { s.hold = false; s.request_at = now_ms; }
+-        return n;
+-    }
+-    if (s.request_type < 0 || s.request_served || s.request_answering) return 0;
++        printf("NATIVE party release: 17/17 req=%d w2=%04x\n",
++               s.request_type, s.pb.has_init ? (unsigned)rd16(s.pb.init_slot + 4) : 0x80u);
++        return lead_release_frame(out);
++    }
++    if (s.request_type < 0 || (size_t)s.request_type >= sizeof(kRequestFragments) ||
++        s.request_served || s.request_answering) return 0;
+     if (s.request_attempts >= TRADE_SHIM_MAX_REREQUESTS || now_ms - s.request_at < TRADE_SHIM_LEAD_REREQUEST_MS
+         || now_ms - s.last_command_ms < TRADE_SHIM_REREQUEST_MS) return 0;
++    if (s.party.batch && (s.party.ambiguous || s.party.orphan || !s.party.parent_init ||
++        now_ms - s.party.progress >= 15000 ||
++        s.party.parent_mask != menu_all() ||
++        (s.party.inferred && s.party.previous && !s.party.changed))) return 0;
+     /* Request refused by the Switch's link layer (barrier still open). The GBA asks once.
+        Request only: the block already reached the Switch, and a second copy would cut
+        into the answer. */
+@@ -1038,6 +1539,8 @@
+     log_event(now_ms, EV_REREQUEST, (uint8_t)(0x10 | s.request_attempts), (uint16_t)s.request_type, 1);
+     printf("LDN_BRIDGE Switch has not answered the GBA's party request %d, repeating it (attempt %d)\n",
+            s.request_type, s.request_attempts);
++    if (s.party.batch) printf("NATIVE sync retry b=%u t=%d att=%d inferred=%u\n",
++        s.party.batch, s.request_type, s.request_attempts, (unsigned)s.party.inferred);
+     return lead_release_frame(out);
+ }
+ 

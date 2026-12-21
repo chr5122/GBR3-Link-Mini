@@ -1,0 +1,220 @@
+--- a/common/trade_shim.c
++++ b/common/trade_shim.c
+@@ -187,6 +187,14 @@
+         uint8_t curr[19][12];
+         uint8_t prev[19][12];
+     } party;
++    struct {
++        bool locked, init, verified;
++        unsigned tries;
++        int64_t since, sent;
++        uint32_t mask;
++        uint8_t tail[8], data[17][12];
++    } repair;
++    uint8_t pending_child[14];
+     /* Lead hold: GBA block commands held from its last post-trade round until the
+        Switch's extra round is answered. */
+     bool hold, hold_invalid, hold_reported, lead_closed;
+@@ -836,6 +844,7 @@
+ {
+     s.request_type = -1;
+     s.request_answering = s.request_served = false;
++    memset(&s.repair, 0, sizeof(s.repair));
+     memset(&s.party, 0, sizeof(s.party));
+     s.request_at = 0;
+     s.request_attempts = 0;
+@@ -851,6 +860,7 @@
+ static void lead_close_blocks(void)
+ {
+     lead_clear_block();
++    memset(s.pending_child,0,sizeof(s.pending_child));
+     s.lead_closed = true;
+ }
+ 
+@@ -936,6 +946,7 @@
+         s.party.prev_count = 0;
+     }
+     s.party.previous = prior;
++    memset(&s.repair, 0, sizeof(s.repair));
+     s.party.batch = batch;
+     s.party.expect = batch_frags(type);
+     s.party.inferred = inferred;
+@@ -1049,6 +1060,136 @@
+     }
+ }
+ 
++/* Entry only. The child repeats SendLastBlock until it sees its own last
++   index echoed. Keep that index out of the parent's receive flags until we
++   have all the parent fragments. Keep the child tag stream consecutive.
++   Never delay a save round, post-save replay or normal completed block. */
++static bool repair_tail(uint8_t *slot, int64_t now, bool *forward)
++{
++    if ((rd16(slot) & 0xff1f) != (RFUCMD_SEND_BLOCK | 16)) return false;
++    if (!s.repair.locked) {
++        if (s.trades || s.last_round != 3 || s.hold || s.post_trade || s.lead_closed ||
++            !s.party.batch || s.party.batch > 3 || s.request_type != 1 ||
++            s.party.expect != 17 || s.party.inferred || !s.party.parent_init ||
++            !s.party.init || s.party.ambiguous || s.party.orphan || s.request_served ||
++            s.request_frags != 0xffffu || s.party.parent_mask == menu_all()) return false;
++        s.repair.locked = true;
++        s.repair.since = now;
++        memcpy(s.repair.tail, slot+2, 8);
++        /* Keep the original last command, including its actual tag. The
++           child might send only one copy. Drain it on a later idle tick. */
++        memcpy(s.pending_child,slot,14);
++        *forward=false;
++        return true;
++    }
++    if (memcmp(s.repair.tail, slot+2, 8)) s.party.ambiguous = true;
++    if (!s.party.ambiguous && s.party.parent_mask == menu_all()) {
++        s.repair.locked = false;
++        if (s.repair.tries) printf("NATIVE sync resume b=%u tries=%u\n",
++                                  s.party.batch, s.repair.tries);
++        return false; /* pass a fresh, unmodified final command and its actual tag */
++    }
++
++    /* Use an otherwise ignored standby number as in the extra-round
++       handler. A real repeat supplies the tag for a bounded same-size
++       request. No fresh tag is invented and no child payload is fabricated. */
++    uint16_t tag = slot[0] & 0xe0;
++    memset(slot, 0, 14);
++    wr16(slot, RFUCMD_READY_EXIT_STANDBY | tag);
++    wr16(slot+2, 0xffff);
++    if (s.party.ambiguous || s.repair.verified || s.repair.tries >= 2 ||
++        now - s.repair.since < 350 || now - s.repair.since >= 10000 ||
++        now - s.party.progress < 300 || now - s.request_at < 1400 ||
++        (s.repair.tries && now - s.repair.sent < 2500) ||
++        !s.party.parent_mask) return true;
++    wr16(slot, RFUCMD_SEND_BLOCK_REQ | tag);
++    wr16(slot+2, 1);
++    s.repair.sent = now;
++    ++s.repair.tries;
++    s.repair.init = false;
++    s.repair.mask = 0;
++    printf("NATIVE sync ask_parent b=%u pMiss=%05x try=%u\n", s.party.batch,
++           (unsigned)(menu_all() & ~s.party.parent_mask),s.repair.tries);
++    return true;
++}
++
++/* One-command FIFO. Preserve all three tag bits across busy ticks.
++   While waiting, an idle remains idle and a repeated tail frees the prior
++   tag for a neutral command or a same-batch request. */
++static void repair_drain(uint8_t *slot)
++{
++    if (!s.pending_child[1]) return;
++    if (s.repair.locked && (s.party.ambiguous || s.party.parent_mask!=menu_all())) {
++        if (!slot[1]) return;
++        if ((rd16(slot)&0xff1f)!=(RFUCMD_SEND_BLOCK | 16) ||
++            memcmp(slot+2,s.repair.tail,8)) s.party.ambiguous=true;
++    }
++    uint8_t temp[14];
++    memcpy(temp,slot,14);
++    memcpy(slot,s.pending_child,14);
++    memcpy(s.pending_child,temp,14);
++}
++
++/* A retry is a separate copy of the SAME 200-byte buffer. Require a fresh
++   INIT, all 17 indices and equality on every observed byte (except padding).
++   Hide the reread from the Switch. Release only the original missing slots. */
++static void repair_parent(uint8_t *slot, int64_t now)
++{
++    uint16_t cmd = rd16(slot);
++    if (cmd == RFUCMD_SEND_BLOCK_REQ) {
++        /* A new parent request would make the two buffers indistinguishable. */
++        s.party.ambiguous = true;
++        memset(slot,0,14);
++        printf("NATIVE sync blocked b=%u boundary\n",s.party.batch);
++        return;
++    }
++    if (cmd != RFUCMD_SEND_BLOCK_INIT && (cmd & 0xff00) != RFUCMD_SEND_BLOCK) return;
++    if (s.party.ambiguous || now-s.repair.since >= 10000) goto hide;
++    if (cmd == RFUCMD_SEND_BLOCK_INIT) {
++        if (rd16(slot+2)!=17 || rd16(slot+4)!=0x80) goto conflict;
++        if (!s.repair.tries) return; /* original INIT repeats */
++        if (s.repair.mask) goto conflict;
++        s.repair.init = true;
++    } else {
++        if (!s.repair.tries) return; /* Late original, before asking for a new copy. */
++        if (!s.repair.init) goto hide; /* A retry without its own INIT is untrusted. */
++        unsigned i=cmd & 255u;
++        if (i>=17) goto conflict;
++        unsigned n=i==16 ? 8 : 12;
++        uint32_t bit=1u<<i;
++        if (((s.party.parent_mask & bit) && memcmp(s.party.parent_data[i],slot+2,n)) ||
++            ((s.repair.mask & bit) && memcmp(s.repair.data[i],slot+2,n))) goto conflict;
++        memcpy(s.repair.data[i],slot+2,12);
++        s.repair.mask |= bit;
++        if (!s.repair.verified && s.repair.mask==menu_all()) {
++            s.repair.verified=true;
++            printf("NATIVE sync verified b=%u n=17\n",s.party.batch);
++        }
++    }
++    goto hide;
++conflict:
++    s.party.ambiguous=true;
++    printf("NATIVE sync blocked b=%u conflict\n",s.party.batch);
++hide:
++    memset(slot,0,14);
++}
++
++static size_t repair_send(int64_t now,uint8_t *out)
++{
++    if (!s.repair.verified || s.party.ambiguous || now-s.repair.since >= 10000)
++        return 0;
++    for (unsigned i=0;i<17;++i) {
++        if (s.party.parent_mask & (1u<<i)) continue;
++        uint16_t cmd=RFUCMD_SEND_BLOCK | i;
++        size_t n=build_host_frame(out,cmd,0,0,0);
++        memcpy(out+5,s.repair.data[i],12);
++        menu_parent(cmd,0,out+3,now);
++        printf("NATIVE sync restored b=%u idx=%u\n",s.party.batch,i);
++        return n;
++    }
++    return 0;
++}
++
+ /* Measured observations only. P/C masks give the missing zero-based indices.
+    Called on the main task even if neither side sends or the TX queue is busy. */
+ static void menu_report(int64_t now)
+@@ -1236,6 +1377,7 @@
+     if (length < 16) return 0;
+     if (((rd16(payload) >> 10) & 15) != 4) return 0;  /* not a UNI frame */
+     uint8_t *slot = payload + 2;
++    if (length==16 && (payload[0]&31u)==14 && forward) repair_drain(slot);
+     if (slot[1] == 0) return 0;                        /* idle: no command */
+     s.quiet_since = now_ms;
+     s.have_tag = true;
+@@ -1266,6 +1408,8 @@
+             if (s.pt_cmask == all) pt_flush_c(now_ms);
+         }
+     }
++    if (length == 16 && (payload[0] & 31u) == 14 && forward && repair_tail(slot,now_ms,forward))
++        return 0;
+     if (!lead_party_tail(command, slot, length == 16 && (payload[0] & 31u) == 14))
+         s.last_command_ms = now_ms;
+     if (!s.party.batch && !s.hold && s.request_type >= 0 && !s.request_served)
+@@ -1348,6 +1492,16 @@
+     if (((header >> 14) & 15) != 4) return;             /* not a UNI frame */
+     size_t size = header & 0x7f;
+     if (size < 28 || 3 + size > length) return;
++    if (s.repair.locked && rd16(payload+3)!=RFUCMD_READY_CLOSE_LINK &&
++        (rd16(payload+17)&0xff1f)!=RFUCMD_READY_CLOSE_LINK)
++        repair_parent(payload+3,now_ms);
++    if (s.repair.locked || s.repair.tries) {
++        /* Never forward the local request echo to the Switch. */
++        uint16_t op=rd16(payload+17)&0xff1f, arg=rd16(payload+19);
++        if ((op==RFUCMD_SEND_BLOCK_REQ && arg==1) ||
++            (op==RFUCMD_READY_EXIT_STANDBY && arg==0xffff))
++            memset(payload+17,0,14);
++    }
+     for (int i = 0; i < 2; ++i)                       /* slot 0: GBA, slot 1: echo of the Switch */
+     {
+         uint8_t *slot = payload + 3 + 14 * i;
+@@ -1478,6 +1632,7 @@
+ {
+     if (s.lead_closed || capacity < 73) return 0;
+     menu_report(now_ms);
++    if (s.repair.locked) return repair_send(now_ms,out);
+     if (s.replay_index < s.replay_count)
+     {
+         size_t n = lead_release_frame(out);

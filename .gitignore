@@ -1,0 +1,15 @@
+.local/
+build/
+dist/
+__pycache__/
+*.pyc
+*.keys
+*.pem
+*.bin
+*.elf
+*.sav
+*.gba
+*.nds
+*.log
+wifi.ini
+.DS_Store
