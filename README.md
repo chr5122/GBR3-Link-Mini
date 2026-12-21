@@ -17,7 +17,7 @@ DS Lite (host)  ←→  ESP32-S3  ←→  Switch (guest)
 
 ## What has been tested
 
-The maintainer completed **three consecutive trades** on real hardware with GBARunner3 **v1.5.4 clean** and Mini **v0.4.0**. This is an early public test for the FireRed / LeafGreen two-player trade flow. Battles, Union Room, virtual cable, online play and Switch hosting are outside this release. Older builds may fall back to legacy transport. They have not passed the same test.
+In hardware tests with **GBARunner3 v1.5.4 clean + Mini v0.4.0**, the connection stayed stable across **multiple consecutive trades**. This is an early public test for the FireRed / LeafGreen two-player trade flow. Battles, Union Room, virtual cable, online play and Switch hosting are outside this release. Older builds may fall back to legacy transport. They have not passed the same test.
 
 The [GBARunner3 project](https://github.com/chr5122/GBARunner3-Slot2-Online) is separate. New board owners should start with the [first installation guide](INSTALL.md#english) and the FULL ZIP. Complete the upstream board setup before flashing Mini. Neither ZIP includes the DS build, games, saves, keys or personal device configuration.
 
@@ -31,7 +31,7 @@ The [GBARunner3 project](https://github.com/chr5122/GBARunner3-Slot2-Online) is 
 
 ## 中文上手
 
-维护者使用 **GBARunner3 v1.5.4 clean + Mini v0.4.0** 在 NDSL 和 Switch 之间实机连续完成了 **3 次交换**。本次公开测试面向火红／叶绿双人交换。对战、联盟房间、虚拟有线、公网模式和 Switch 当组长不在本版验证范围内。旧掌机版本可能回退到旧协议，尚未完成同等验证。
+实机测试中，使用 **GBARunner3 v1.5.4 clean + Mini v0.4.0** 的 NDSL 与 Switch **连续多次交换宝可梦，连接稳定**。本次公开测试面向火红／叶绿双人交换。对战、联盟房间、虚拟有线、公网模式和 Switch 当组长不在本版验证范围内。旧掌机版本可能回退到旧协议，尚未完成同等验证。
 
 [掌机项目](https://github.com/chr5122/GBARunner3-Slot2-Online) 单独发布。请核对掌机文件版本。新板请先完成设备初始化，再用 FULL 包刷入三段固件。两个版本包均不含掌机程序、游戏、存档、密钥或个人配置。
 

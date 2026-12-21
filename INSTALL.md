@@ -2,7 +2,7 @@
 
 [完整包 FULL ZIP](https://github.com/chr5122/GBR3-Link-Mini/releases/download/v0.4.0/GBR3-Link-Mini-v0.4.0-ESP32-S3-FULL.zip) · [English instructions](#english) · [已装 Mini 的板子只升级应用](https://github.com/chr5122/GBR3-Link-Mini/blob/main/UPGRADE.md)
 
-**从新板到联机分两步。** 先完成 GB-Link 的设备初始化，再一次写入 Mini 的引导程序、分区表和应用。Mini v0.4.0 的 USB 输入不接收配置命令，不能跳过第一步。三连交换的实测使用已经配置的板子。完整包做过离线镜像、分区和模拟写入检查，尚未在全新板上跑完本指南。
+**从新板到联机分两步。** 先完成 GB-Link 的设备初始化，再一次写入 Mini 的引导程序、分区表和应用。Mini v0.4.0 的 USB 输入不接收配置命令，不能跳过第一步。交换测试使用的是已配置的开发板。完整包做过离线镜像、分区和模拟写入检查，尚未在全新板上跑完本指南。
 
 ### 1. 准备开发板
 
