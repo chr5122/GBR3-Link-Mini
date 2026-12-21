@@ -42,7 +42,7 @@ python install_full.py --port COM5
 ### 3. 开始交换
 
 1. 正常启动后可用 115200 波特率查看 `NATIVE idle`。这只表示 Mini 已启动。若只有启动日志却无法建房，先确认第一步已完成。
-2. 掌机推荐 GBARunner3 v1.5.4 clean，需单独准备。NDSL 选本地模式，按 **L + R + X** 开启绿框无线，在无线俱乐部当双人交换组长。
+2. 另行下载[掌机正式版 GBARunner3 v1.5.4](https://github.com/chr5122/GBARunner3-Slot2-Online/releases/download/v1.5.4/GBARunner3_v1.5.4.nds)。NDSL 选本地模式，按 **L + R + X** 开启绿框无线，在无线俱乐部当双人交换组长。
 3. 附近只保留自己的交换房间。按住板上 BOOT 约一秒后松开。看到 `NATIVE host ready ch=11` 后由 Switch 从本地无线加入。`NATIVE joined rel=1` 表示掌机侧可靠传输已启用。
 4. 核对训练家和队伍，先用已备份的测试存档尝试。双方完成保存前不要断电。正常退出后可改用充电宝供电。
 
@@ -55,7 +55,7 @@ This full kit contains all three Mini firmware segments. The maintainer tested t
 3. Extract the **FULL** ZIP. Choose one method.
    - **Browser** — In desktop Chrome or Edge, close other serial tools and open [Espressif ESP Tool](https://espressif.github.io/esptool-js/). Select **Program → Connect**, confirm ESP32-S3 and click **Add HEX File** once. Choose `GBR3-Link-Mini-v0.4.0-FULL.hex`. Check the three addresses and lengths against the table above. The initial empty row can stay. If HEX import is unavailable, start over and use **Add File** with the three BIN files and addresses instead. Never mix methods. Leave **Erase all unchecked**, never click **Erase Flash** and set all three flash options to **keep**. Select **Program** and wait for all writes and checks to finish. Disconnect and reset with BOOT released. If connection fails, hold BOOT, tap RST, release BOOT and reconnect.
    - **Terminal** — In the extracted folder use Python 3.10+ and the commands under 2B. Replace COM5 with your port. Without a port the script checks the files offline. Type CHECK to reset and compare the partition table, then INSTALL to write all three parts on the same board. Stop on any error. The script does not check personal settings.
-4. Look for `NATIVE idle` at 115200 baud. Lead a local Wireless Club trade on DS Lite using L + R + X and GBARunner3 v1.5.4 clean (separate). Hold BOOT for one second, release and join on Switch. Check for `NATIVE joined rel=1`. Use backed-up test saves and wait until both sides finish saving before disconnecting.
+4. Look for `NATIVE idle` at 115200 baud. Lead a local Wireless Club trade on DS Lite using L + R + X and [GBARunner3 v1.5.4 for DS Lite](https://github.com/chr5122/GBARunner3-Slot2-Online/releases/download/v1.5.4/GBARunner3_v1.5.4.nds) (separate download). Hold BOOT for one second, release and join on Switch. Check for `NATIVE joined rel=1`. Use backed-up test saves and wait until both sides finish saving before disconnecting.
 
 ### Layout · 分区
 
