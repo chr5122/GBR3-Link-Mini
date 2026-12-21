@@ -1,6 +1,6 @@
 # ESP32-S3 v0.4.0 · App update / 应用升级
 
-[Get the release ZIP / 下载固件压缩包](https://github.com/chr5122/GBR3-Link-Mini/releases/tag/v0.4.0) · [Source / 对应源码](https://github.com/chr5122/GBR3-Link-Mini/tree/v0.4.0)
+[App-only ZIP / 仅升级应用](https://github.com/chr5122/GBR3-Link-Mini/releases/download/v0.4.0/GBR3-Link-Mini-v0.4.0-ESP32-S3.zip) · [New board / 新板首次安装](INSTALL.md) · [Source / 对应源码](https://github.com/chr5122/GBR3-Link-Mini/tree/v0.4.0)
 
 **Existing installations only.** This update targets an already configured ESP32-S3 with the compatible single-app layout, such as the Mini v0.3.6 / v0.3.7 test setup. The app was built for 8 MB flash, DIO, 80 MHz. Larger boards must have the same layout. Do not use on a blank board, on a different chip, or with an unknown, encrypted or secure-boot setup. Keep a verified recovery backup and the previous working app. End all game sessions and close serial monitors before connecting one board.
 
