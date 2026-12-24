@@ -1,4 +1,4 @@
-"""Install the v0.4.0 first-use kit after upstream board setup. Checks only by default."""
+"""Install the v0.6.0 first-use kit after upstream board setup. Checks only by default."""
 import argparse
 import hashlib
 import subprocess
@@ -7,9 +7,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 PARTS = [
-    ("0x0000", "0x0000-bootloader.bin", "6bfcbc035c361aa99c0b3bb57eb6c6d10641ccf03050323e31f61f68bce2b82a"),
+    ("0x0000", "0x0000-bootloader.bin", "45a1bb606dd2431195f544bf6688d34adb2be38100428ce4c2f1f9cca0299c83"),
     ("0x8000", "0x8000-partition-table.bin", "5295e8c42d6fb5f95e4e8a185932c6191d27cfc5078322475347e40e71af815a"),
-    ("0x10000", "0x10000-mini-v0.4.0.bin", "12c61355c5fc928c1c8782c4c7731cca01dc544fefcade31ba72aa3e03bbe07d"),
+    ("0x10000", "0x10000-mini-v0.6.0.bin", "99ef1f8611c0598ff58502078700c96cd8b95c6d4dab668e0af917d935ec5691"),
 ]
 
 
@@ -50,7 +50,7 @@ def main():
     check_files()
     parts = [value for part in PARTS for value in part[:2]]
     run("write-flash", "--flash-mode", "keep", "--flash-freq", "keep", "--flash-size", "keep", *parts)
-    print("Write complete. Watch for NATIVE idle after reset. / 写入完成，重启后查看 NATIVE idle。")
+    print("Write complete. Watch for NATIVE_AUTO idle after reset. / 写入完成，重启后查看 NATIVE_AUTO idle。")
 
 
 if __name__ == "__main__":

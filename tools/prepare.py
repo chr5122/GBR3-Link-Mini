@@ -1,4 +1,4 @@
-"""Generate an isolated GB-Link integration tree from two pinned local checkouts."""
+"""Generate an isolated GB-Link integration tree for v0.6.0 (triple-mode: FRLG fwd + FRLG rev + RSE cable)."""
 import io
 import os
 import subprocess
@@ -33,7 +33,7 @@ def generate():
     with tarfile.open(fileobj=io.BytesIO(archive)) as src:
         src.extractall(OUT, filter='data')
     replace('main/CMakeLists.txt', 'SRCS ${BRIDGE_SOURCES}',
-            'SRCS native/native_core.c native/native_port.c native/rfu_reliable.c ${BRIDGE_SOURCES}')
+            'SRCS native/native_core.c native/native_rev_core.c native/cable_translator.c native/native_cable_core.c native/native_port.c native/rfu_reliable.c ${BRIDGE_SOURCES}')
     replace('main/CMakeLists.txt', 'INCLUDE_DIRS "."', 'INCLUDE_DIRS "." "native"')
     link = FW / 'main/native'
     if not link.is_symlink():
@@ -53,6 +53,9 @@ def generate():
             '.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA};')
     replace(probe, 'ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));',
             'native_init();\n    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));')
+    # Tune random STA MAC per join so nr_endpoint(s_station_mac) == 0xFFF0 (cable bridge_id 0xFFFF > ndsl_id).
+    replace(probe, 'esp_fill_random(s_station_mac, 6); s_station_mac[0] = (s_station_mac[0] & 0xfc) | 2;',
+            'esp_fill_random(s_station_mac, 6); s_station_mac[0] = (s_station_mac[0] & 0xfc) | 2; native_tune_sta_mac(s_station_mac);')
     ctl = 'common/ldn_control.c'
     replace(ctl, '    pico_link_start();\n    trade_shim_boot', '    trade_shim_boot')
     replace(ctl, 'if (n > 0) s_console_us = esp_timer_get_time();',
@@ -68,15 +71,38 @@ def generate():
     body('static void to_pico(const uint8_t *frame, size_t length)',
          '    if (native_from_switch(frame, length)) ++g.frames_to_gba;\n    else ++g.to_gba_lost;')
     body('static bool adapter_link_live(void)', '    return native_armed();')
+    replace(pia, 'static bool searches_reported(void) { return pico_link_gba_search_age_ms() >= 0; }',
+            'static bool searches_reported(void) { return false; }')
+    body('static bool gba_searching(void)', '    return adapter_link_live();')
     body('static void drain_adapter(void)', '    native_poll(feed_rfu1);')
     replace(pia, '    if (!pico_link_gba_active()) pico_link_set_mode();', '    native_reset();')
-    replace(pia, 'if (pico_link_port() != PICO_PORT_HOST)', 'if (native_host_only())')
+    # Always restart in place without rebooting the ESP32-S3.
+    replace(pia, 'if (pico_link_port() != PICO_PORT_HOST)', 'if (true)')
     replace(pia, '    pico_link_reset_inbound();', '    /* No physical adapter. */')
     replace(pia, '    cfg->maximum = 6;', '    cfg->maximum = 2;')
-    replace(pia, 'cfg->channel = channel ?', 'cfg->channel = native_host_only() ? 11 : channel ?')
+    replace(pia, 'static const unsigned kChannels[] = {1, 6, 11, 2, 3, 4, 5, 7, 8, 9, 10};',
+            'static const unsigned kChannels[] = {11, 1, 6};')
+    replace(pia, '    cfg->channel = channel ? channel : kHostChannels[esp_random() % 3];',
+            '    cfg->channel = 11; (void)channel; (void)kHostChannels;')
     replace(pia, '    g.state = BR_HOST;', '    g.state = BR_HOST;\n    native_host_ready();')
-    replace(pia, 'void pia_bridge_room(const ldn_network_t *net)\n{',
-            'void pia_bridge_room(const ldn_network_t *net)\n{\n    if (native_host_only()) return;')
+    replace(pia, '            g.state = BR_AUTH;', '            g.state = BR_AUTH;\n            native_rev_joining();')
+    replace(pia, '    g.state = BR_RUN;',
+            '    g.state = BR_RUN;\n    native_rev_ready((uint8_t)g.net.channel);')
+    # R1 room discovery observation (logs channel/activity/host without touching secrets).
+    replace(pia, '    if (g.state == BR_SCAN)\n    {\n        if (union_room || net->communication_id != FIRERED_ID || !gba_wants_room()) return;',
+            '''    if (g.state == BR_SCAN)
+    {
+        if (net->communication_id == FIRERED_ID) {
+            uint8_t r1_rec[APP_RECORD];
+            bool r1_ok = read_room_record(net->app_data, net->app_data_len, r1_rec);
+            uint8_t r1_act = r1_ok ? (uint8_t)(bin_u16(r1_rec + 16) & 0x7fu) : 0u;
+            const char *r1_host = "";
+            for (int i = 0; i < net->member_count; ++i)
+                if (net->members[i].index == 0 && net->members[i].name[0]) r1_host = net->members[i].name;
+            native_observe_room((uint8_t)net->channel, (uint8_t)net->member_count,
+                                (uint8_t)net->maximum, r1_act, r1_ok, r1_host);
+        }
+        if (union_room || net->communication_id != FIRERED_ID || !gba_wants_room()) return;''')
     replace(pia, '    case BR_SCAN:\n        drain_adapter();', '''    case BR_SCAN:
         if (native_host_only()) {
             listen_on(11, now);
@@ -85,7 +111,7 @@ def generate():
         }
         drain_adapter();''')
     replace(pia, 'else if (room_idle()) search_other_channels(now);',
-            'else if (!native_host_only() && room_idle()) search_other_channels(now);')
+            'else if (false && room_idle()) search_other_channels(now);')
     replace(pia, 'if (g.connecting < 0)', 'if (g.connecting < 0 && native_accepting())')
     # A Switch may disconnect before the DS finishes the game's close procedure.
     replace(pia, 'else if (!any_client() && now - g.gba_beacon_ms > BEACON_TIMEOUT_MS)',
@@ -98,7 +124,7 @@ void app_main(void)
 #if CONFIG_ESP_CONSOLE_UART_DEFAULT
     ESP_ERROR_CHECK(uart_set_pin(UART_NUM_0, U0TXD_GPIO_NUM, UART_PIN_NO_CHANGE,
                                  UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE));
-    printf("NATIVE UART ready native-rfu-0.4.0\n");
+    printf("NATIVE UART ready native-rfu-0.6.0\n");
 #endif''')
     replace('sdkconfig.defaults.esp32s3', 'CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y',
             'CONFIG_ESP_CONSOLE_UART_DEFAULT=y')
@@ -111,7 +137,7 @@ void app_main(void)
     with header.open('a') as f:
         f.write('\nbool trade_shim_menu_poll(int64_t now, bool pressed);\n')
     with (FW / 'sdkconfig.defaults.esp32s3').open('a') as defaults:
-        defaults.write('\nCONFIG_APP_PROJECT_VER_FROM_CONFIG=y\nCONFIG_APP_PROJECT_VER="native-rfu-0.4.0"\n')
+        defaults.write('\nCONFIG_APP_PROJECT_VER_FROM_CONFIG=y\nCONFIG_APP_PROJECT_VER="native-rfu-0.6.0"\n')
 
 
 if __name__ == '__main__':

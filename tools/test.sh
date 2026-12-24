@@ -5,9 +5,20 @@ mkdir -p .local/tests
 clang -std=c11 -Wall -Wextra -Werror -pedantic -O1 -g -fsanitize=address,undefined \
   -fno-omit-frame-pointer -Ifirmware firmware/native_core.c tests/test_core.c -o .local/tests/core
 .local/tests/core
+clang -std=c11 -Wall -Wextra -Werror -pedantic -O1 -g -fsanitize=address,undefined \
+  -fno-omit-frame-pointer -Ifirmware firmware/native_core.c firmware/native_rev_core.c \
+  firmware/rfu_reliable.c tests/test_rev_core.c -o .local/tests/rev_core
+.local/tests/rev_core
 clang -std=c11 -Wall -Wextra -Werror -pedantic -O2 -fsanitize=address,undefined \
   -fno-omit-frame-pointer -Ifirmware firmware/rfu_reliable.c tests/test_reliable_sim.c -o .local/tests/reliable_sim
 .local/tests/reliable_sim
+clang -std=c11 -Wall -Wextra -Werror -pedantic -O1 -g -fsanitize=address,undefined \
+  -fno-omit-frame-pointer -Ifirmware firmware/cable_translator.c tests/ct_harness.c -o .local/tests/ct_harness
+node tests/cable_compat.mjs
+clang -std=c11 -Wall -Wextra -Werror -pedantic -O1 -g -fsanitize=address,undefined \
+  -fno-omit-frame-pointer -Ifirmware firmware/native_core.c firmware/cable_translator.c \
+  firmware/native_cable_core.c tests/test_cable_core.c -o .local/tests/cable_core
+.local/tests/cable_core
 # Regenerate the pinned bridge before testing the same shim that goes on the board.
 python3.12 tools/prepare.py
 fw=.local/generated/firmware
